@@ -120,7 +120,13 @@ IF YOU DO NOT FULLY UNDERSTAND THE RISKS OF LITHIUM BATTERIES, DO NOT USE THIS P
 
 The firmware implements the Dyson serial protocol with TLV-based communication.
 Cell-voltage registers `0x2301`..`0x2307` and cell min/max return a shared
-snapshot of the measured cells for each request frame. Full-charge capacity is
+snapshot of the measured cells for each request frame. With
+`PROT_CELL_V_REPORT_AVG` (the default) every one of them instead reports the
+pack average, floored at the weakest real cell: a cell that sags under the
+turbo load can no longer be seen by the cleaner, which gates its boost mode
+on these readings. The internal safety checks, balancing and the fuel gauge
+always run on the true per-cell values, and the debug log shows them
+unchanged. Full-charge capacity is
 the learned value in 0.01 mAh units. Version reads honor their offset, and
 masked-write requests `0x8216` receive the raw `0x0001` acknowledgement; the
 requested masked value is still not applied. The existing nonblocking protocol
@@ -139,6 +145,7 @@ faults, and runtime calculation retains precision before its final division.
 | `TRIGGER_TOGGLE_MODE` | `2` | Trigger behaviour. `0` = momentary (hold to run, the V11/V15 behaviour). `1` = toggle (each press flips run/stop; hold past `TRIGGER_HOLD_MS` to force stop). `2` = hybrid, see [Trigger](#trigger). Set to `1` for the Dyson V12, whose trigger is a click-to-latch button rather than a held switch. |
 | `PACK_MAX_CAPACITY_MAH` | `4000` | Capacity of ONE fitted cell (the pack is 7S1P). Only a starting point - the first full cycle learns the real figure within 30%..120% of it (1200..4800 mAh at 4000). Also seeds the defaults; the cleaner receives the learned full-charge capacity. Original Dyson cells are 3600. |
 | `CELL_BALANCE_ENABLE` | `1` | Passive cell balancing on the dock, see [Cell Balancing](#cell-balancing). `0` compiles it out. |
+| `PROT_CELL_V_REPORT_AVG` | `1` | What the cleaner is told the cells read: `1` = the pack average (floored at the weakest real cell) for every per-cell register and cell min/max, so a sagging cell cannot block turbo; `0` = the true per-cell values. See [Supported Vacuum Models](#supported-vacuum-models). |
 | `SHIP_MODE_ENABLE` | `1` | `0` keeps the pack from ever entering SHIP mode - a bench setting, see [Sleep and Wake](#sleep-and-wake). |
 | `SERIAL_DEBUG`, `PROT_DEBUG_PRINT` | `1` | Debug log, see [Debug Log](#debug-log). Set either switch to `0` to disable its output; set both to `0` to disable the debug UART. |
 

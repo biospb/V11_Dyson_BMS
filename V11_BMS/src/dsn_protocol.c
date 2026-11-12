@@ -993,6 +993,42 @@ static bool dispatch_pair(proc_ctx_t *in_ctx, uint16_t pair, uint8_t *out_data, 
   }
 }
 
+#if PROT_CELL_V_REPORT_AVG
+/**
+ * @brief  The value reported to the cleaner for every cell: the pack average,
+ *         floored at the weakest real cell of the snapshot.
+ *
+ * A failing cell sags hardest under load, and the cleaner gates its boost
+ * mode on the cell readings it sees, so per-cell reporting let one sagging
+ * cell block turbo while the BMS protections were nowhere near tripping.
+ * The average still falls as the pack empties, so low-battery behaviour is
+ * unchanged, and nothing here touches the values the safety checks,
+ * balancing and the fuel gauge run on - those always see the true cells.
+ *
+ * @param cells  Seven real cell voltages in mV (never NULL at the call sites).
+ * @return       Average in mV, not below the weakest cell.
+ */
+static uint16_t tlv_reported_cell_mv(const uint16_t *cells)
+{
+  uint32_t sum = 0;
+  uint16_t min = cells[0];
+  uint16_t avg;
+
+  for (uint8_t i = 0; i < HANDSHAKE_NUM_CELLS; i++)
+  {
+    sum += cells[i];
+    if (cells[i] < min)
+      min = cells[i];
+  }
+
+  avg = (uint16_t)(sum / HANDSHAKE_NUM_CELLS);
+  /* sum >= 7*min already forces the integer average at or above the weakest
+     cell; the clamp keeps that promise explicit should the averaging ever
+     change (e.g. into a dropped-outlier scheme that could dip below it). */
+  return (avg < min) ? min : avg;
+}
+#endif
+
 /**
  * @brief  TLV register dispatcher: map (TYPE<<8)|REG keys to BMS sensor values.
  * @return true if key known.
@@ -1011,7 +1047,14 @@ static bool dispatch_tlv_read(uint16_t key, uint8_t *out_data, uint16_t *out_len
   {
     if (tlv_cell_voltages == NULL)
       return false;
+#if PROT_CELL_V_REPORT_AVG
+    /* All seven registers report the same average - see
+       tlv_reported_cell_mv(). The cleaner then reads a perfectly even pack
+       and a sagging cell cannot gate its boost mode. */
+    HTOLE16(out_data, tlv_reported_cell_mv(tlv_cell_voltages));
+#else
     HTOLE16(out_data, tlv_cell_voltages[key - TLV_CELL_V_FIRST]);
+#endif
     *out_len = 2;
     return true;
   }
@@ -1057,10 +1100,14 @@ static bool dispatch_tlv_read(uint16_t key, uint8_t *out_data, uint16_t *out_len
     case TLV_MAX_CELL_V:  // 0x250B: max cell voltage mV
       if (tlv_cell_voltages == NULL)
         return false;
+#if PROT_CELL_V_REPORT_AVG
+      val = tlv_reported_cell_mv(tlv_cell_voltages);
+#else
       val = tlv_cell_voltages[0];
       for (uint8_t i = 1; i < HANDSHAKE_NUM_CELLS; i++)
         if (tlv_cell_voltages[i] > val)
           val = tlv_cell_voltages[i];
+#endif
       HTOLE16(out_data, val);
       *out_len = 2;
       return true;
@@ -1068,10 +1115,17 @@ static bool dispatch_tlv_read(uint16_t key, uint8_t *out_data, uint16_t *out_len
     case TLV_MIN_CELL_V:  // 0x250C: min cell voltage mV
       if (tlv_cell_voltages == NULL)
         return false;
+#if PROT_CELL_V_REPORT_AVG
+      /* The minimum is the value a sagging cell reaches first, and the one
+         the cleaner reads to gate its boost mode - it reports the same
+         average as everything else while PROT_CELL_V_REPORT_AVG is set. */
+      val = tlv_reported_cell_mv(tlv_cell_voltages);
+#else
       val = tlv_cell_voltages[0];
       for (uint8_t i = 1; i < HANDSHAKE_NUM_CELLS; i++)
         if (tlv_cell_voltages[i] < val)
           val = tlv_cell_voltages[i];
+#endif
       HTOLE16(out_data, val);
       *out_len = 2;
       return true;

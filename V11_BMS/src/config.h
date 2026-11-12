@@ -281,6 +281,23 @@
 // width and 'l' modifier. Set to 0 to go back to the C library.
 #define TINY_PRINTF_ENABLE                  1
 
+// What the cleaner is told the cells read, over the Dyson protocol
+// (per-cell registers 0x2301..0x2307 and cell min/max 0x250B/0x250C).
+//
+// 1 = every one of them reports the pack AVERAGE, floored at the weakest
+//     real cell of the snapshot. A failing cell sags hardest under the turbo
+//     load, and the cleaner gates its boost mode on the cell readings it
+//     sees - reporting per-cell values let one sagging cell block turbo on
+//     a pack whose BMS protections were nowhere near tripping. The average
+//     still falls as the pack empties, so the gauge behaviour is unchanged,
+//     and the real per-cell readings never leave this firmware: the
+//     discharge/charge safety checks, balancing and the AFE's own UV trip
+//     all run on the true values.
+// 0 = report each cell as measured, and min/max of those.
+//
+// The debug log always shows the true per-cell readings either way.
+#define PROT_CELL_V_REPORT_AVG              1
+
 // Trigger behaviour: 0 = momentary (hold to run), 1 = toggle (press to run/stop).
 // Trigger behaviour:
 //   0  stock - the motor runs while the trigger is physically held
