@@ -1187,10 +1187,34 @@ static bool bms_trigger_active(void)
 void bms_force_fault(enum BMS_ERROR_CODE code)
 {
   system_interrupt_enter_critical_section();
-  if (!bms_fault_requested || code > bms_error)
+  if ((!bms_fault_requested && (bms_state != BMS_FAULT)) || (code > bms_error))
     bms_error = code;
   bms_state = BMS_FAULT;
   bms_fault_requested = true;
+  system_interrupt_leave_critical_section();
+}
+
+/** @brief True if code is in the self-recovering class (1..BMS_ERR_SHORTCIRCUIT). */
+static bool bms_error_is_recoverable(enum BMS_ERROR_CODE code)
+{
+  return (code != BMS_ERR_NONE) && (code <= BMS_ERR_SHORTCIRCUIT);
+}
+
+/**
+ * @brief Atomically leave BMS_FAULT and drop any latched fault request.
+ *
+ * Paths inside bms_handle_fault() (FET teardown, EEPROM commit, CC ack retry)
+ * can call bms_force_fault() while the pack is already in BMS_FAULT. Leaving
+ * bms_fault_requested set caused bms_mainloop() to bounce straight back into
+ * BMS_FAULT with BMS_ERR_NONE (or block the timeout transition to BMS_SLEEP).
+ */
+static void bms_leave_fault(enum BMS_STATE next_state, bool clear_error)
+{
+  system_interrupt_enter_critical_section();
+  if (clear_error)
+    bms_error = BMS_ERR_NONE;
+  bms_fault_requested = false;
+  bms_state = next_state;
   system_interrupt_leave_critical_section();
 }
 
@@ -2277,8 +2301,7 @@ static void bms_handle_fault(void)
    * again keeps that property true: it is the same ordering the blink pattern
    * relies on to show recoverable faults without a long pulse.
    */
-  bool auto_recover = ((original_error != BMS_ERR_NONE)
-                          && (original_error <= BMS_ERR_SHORTCIRCUIT));
+  bool auto_recover = bms_error_is_recoverable(original_error);
   sw_timer retry_timer = 0;
   sw_timer fault_timer = 0;
   sw_timer giveup_timer = 0;
@@ -2377,6 +2400,11 @@ static void bms_handle_fault(void)
     const bool charger   = dio_read(DIO_CHARGER_CONNECTED);
     const bool retry_due = sw_timer_is_elapsed(&retry_timer, FAULT_RETRY_MS);
 
+    /* Re-derive from the live error: a self-recovering fault that escalated
+       to I2C/cell/sensor/WDT/EEPROM must stop retrying and drop its extended
+       recovery timeout. */
+    auto_recover = bms_error_is_recoverable(bms_error);
+
     if (charger)
     {
       /*
@@ -2445,9 +2473,8 @@ static void bms_handle_fault(void)
         if (bms_is_safe_to_charge())
         {
           BMS_PRINT("BMS:FAULT_RECOVERED err=%d, charger\r\n", original_error);
-          bms_error = BMS_ERR_NONE;
           leds_off();
-          bms_state = BMS_CHARGER_CONNECTED;
+          bms_leave_fault(BMS_CHARGER_CONNECTED, true);
           return;
         }
         /* not safe: bms_error now carries the fresh verdict, which is at
@@ -2465,7 +2492,7 @@ static void bms_handle_fault(void)
          retrying, dark, for FAULT_RECOVER_GIVEUP_MS first - an overheated
          pack cooling down should come back by itself, not need waking. */
       BMS_PRINT("BMS:FAULT timeout, sleeping\r\n");
-      bms_state = BMS_SLEEP;
+      bms_leave_fault(BMS_SLEEP, false);
       return;
     }
 
@@ -2477,9 +2504,8 @@ static void bms_handle_fault(void)
          idle. Harmless today - the next safety check starts from NONE - but
          bms_set_error() only raises, so a stale high code is a trap for any
          later path that sets a lower one before that check runs. */
-      bms_error = BMS_ERR_NONE;
       leds_off();
-      bms_state = BMS_IDLE;
+      bms_leave_fault(BMS_IDLE, true);
       return;
     }
     trigger_state = trigger_now;
@@ -2491,9 +2517,8 @@ static void bms_handle_fault(void)
       if (bms_is_safe_to_discharge())
       {
         BMS_PRINT("BMS:FAULT_RECOVERED err=%d\r\n", original_error);
-        bms_error = BMS_ERR_NONE;
         leds_off();
-        bms_state = BMS_IDLE;
+        bms_leave_fault(BMS_IDLE, true);
         return;
       }
       /*
