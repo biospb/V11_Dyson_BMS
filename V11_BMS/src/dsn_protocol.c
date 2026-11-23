@@ -588,7 +588,9 @@ static void frame_append_crc32(uint8_t *buf)
 static uint8_t frame_stuff(uint8_t *buf, uint8_t frame_len, uint8_t buf_size)
 {
   uint8_t extra = 0;
-  uint8_t total;
+  /* uint16_t: frame_len reaches 131, so 1 + frame_len + extra + 1 can reach
+     264 and wrap uint8_t past the buf_size check below. */
+  uint16_t total;
   uint8_t dst;
   uint8_t i;
   /* must be signed AND wider than uint8_t: frame_len reaches 131 for a
@@ -604,12 +606,12 @@ static uint8_t frame_stuff(uint8_t *buf, uint8_t frame_len, uint8_t buf_size)
       extra++;
   }
 
-  total = 1 + frame_len + extra + 1; // start delimiter + frame data + stuff + end delimiter
+  total = (uint16_t)frame_len + extra + 2u; // start delimiter + frame data + stuff + end delimiter
   if (total > buf_size)
     return 0; // not enough space for stuffed frame
 
-  dst = (total - 1);         // index for end delimiter
-  buf[dst--] = FRAME_DELIM;  // fill end delimiter
+  dst = (uint8_t)(total - 1u); // index for end delimiter
+  buf[dst--] = FRAME_DELIM;    // fill end delimiter
 
   // start from back to avoid overwriting unprocessed data
   for (src = (frame_len - 1); src >= 0; src--)
@@ -631,7 +633,7 @@ static uint8_t frame_stuff(uint8_t *buf, uint8_t frame_len, uint8_t buf_size)
   }
 
   buf[0] = FRAME_DELIM;  // start delimiter
-  return total;
+  return (uint8_t)total;
 }
 
 /**
