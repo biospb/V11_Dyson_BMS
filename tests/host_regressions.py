@@ -14,7 +14,7 @@ SRC = Path(__file__).resolve().parents[1] / "V11_BMS" / "src"
 
 def function(file, name):
     source = (SRC / file).read_text()
-    match = re.search(r"^[\w *]+\b" + name + r"\([^;]*?\)\n\{", source, re.M)
+    match = re.search(r"^(?!\s*\*)[\w *]+\b" + name + r"\([^;\n]*?\)\n\{", source, re.M)
     assert match, name
     depth = 1
     end = match.end()
@@ -122,6 +122,19 @@ int main(void) {
   assert(read_count == before);
   now += 1;
   bq7693_refresh_cells_if_stale();
+  assert(read_count == before + 7);
+
+  // failed read at now == BQ7693_CELL_REUSE_MS + 1: backdated stamp must not
+  // land on 0 ("stopped"), which would drop retry pacing.
+  now = BQ7693_CELL_REUSE_MS + 1u;
+  fail_read = read_count + 1;
+  bq7693_get_cell_voltages(true);
+  fail_read = -1;
+  before = read_count;
+  assert(bq7693_cells_time != 0u);
+  bq7693_refresh_cells_if_stale();
+  assert(read_count == before);
+  bq7693_get_cell_voltages(false);
   assert(read_count == before + 7);
 
   // after standby the snapshot counts as old for both paths, values kept
@@ -402,6 +415,114 @@ int main(void) {
 }
 '''
 
+FAULT = r'''
+enum BMS_STATE { BMS_INIT, BMS_IDLE, BMS_FAULT = 7, BMS_SLEEP = 8 };
+enum BMS_ERROR_CODE {
+  BMS_ERR_NONE = 0,
+  BMS_ERR_PACK_OVERTEMP = 2,
+  BMS_ERR_SHORTCIRCUIT = 4,
+  BMS_ERR_I2C_FAIL = 9,
+  BMS_ERR_EEPROM_FAIL = 12,
+};
+static volatile enum BMS_STATE bms_state = BMS_IDLE;
+static volatile enum BMS_ERROR_CODE bms_error = BMS_ERR_NONE;
+static volatile bool bms_fault_requested = false;
+static void system_interrupt_enter_critical_section(void) {}
+static void system_interrupt_leave_critical_section(void) {}
+'''
+FAULT_MAIN = r'''
+int main(void) {
+  bms_force_fault(BMS_ERR_EEPROM_FAIL);
+  assert(bms_state == BMS_FAULT && bms_error == BMS_ERR_EEPROM_FAIL && bms_fault_requested);
+  bms_fault_requested = false; // simulates bms_handle_fault() entry
+  bms_force_fault(BMS_ERR_I2C_FAIL); // secondary I2C failure must not downgrade EEPROM_FAIL
+  assert(bms_error == BMS_ERR_EEPROM_FAIL && bms_fault_requested);
+  bms_leave_fault(BMS_SLEEP, false);
+  assert(bms_state == BMS_SLEEP && !bms_fault_requested && bms_error == BMS_ERR_EEPROM_FAIL);
+
+  bms_state = BMS_IDLE; bms_error = BMS_ERR_NONE; bms_fault_requested = false;
+  bms_force_fault(BMS_ERR_PACK_OVERTEMP);
+  assert(bms_error_is_recoverable(bms_error));
+  bms_fault_requested = false;
+  bms_force_fault(BMS_ERR_I2C_FAIL); // escalation must flip recoverability
+  assert(bms_error == BMS_ERR_I2C_FAIL && !bms_error_is_recoverable(bms_error));
+  bms_leave_fault(BMS_IDLE, true);
+  assert(bms_state == BMS_IDLE && !bms_fault_requested && bms_error == BMS_ERR_NONE);
+}
+'''
+
+TRIGGER_V12 = r'''
+#undef TRIGGER_TOGGLE_MODE
+#define TRIGGER_TOGGLE_MODE 1
+#define BMS_PRINT(...) do {} while (0)
+typedef uint32_t sw_timer;
+static uint32_t now = 1;
+static void sw_timer_start(sw_timer *t) { *t = now; }
+static bool sw_timer_is_elapsed(sw_timer *t, uint32_t timeout) {
+  if (!*t || now - *t >= timeout) { *t = 0; return true; } return false;
+}
+enum { DIO_CHARGER_CONNECTED, DIO_TRIGGER_PRESSED };
+static bool vac_conn, chg_conn, trig_lvl;
+static bool dsn_prot_get_vacuum_connected(void) { return vac_conn; }
+static uint8_t dio_read(int ch) { return (ch == DIO_CHARGER_CONNECTED) ? chg_conn : trig_lvl; }
+static bool bms_trigger_latched = false;
+static sw_timer bms_trigger_latch_timer = 0;
+static uint8_t bms_trigger_prev_level = 0;
+static bool bms_trigger_was_long = false;
+'''
+TRIGGER_V12_MAIN = r'''
+int main(void) {
+  // Disconnected: physical press must report active (fault dismiss / idle LED) without latching
+  vac_conn = false; chg_conn = false; trig_lvl = false;
+  assert(!bms_trigger_active());
+  trig_lvl = true;
+  assert(bms_trigger_active());
+  assert(!bms_trigger_latched);
+  // Connecting while trigger is still held must not synthesize a toggle
+  vac_conn = true;
+  assert(!bms_trigger_active());
+  // Release then press latches on
+  trig_lvl = false;
+  assert(!bms_trigger_active());
+  trig_lvl = true;
+  assert(bms_trigger_active());
+  // Docking drops latch; physical press still reports active
+  chg_conn = true;
+  assert(bms_trigger_active() && !bms_trigger_latched);
+  trig_lvl = false;
+  assert(!bms_trigger_active());
+  // Undocking stays off until a fresh press
+  chg_conn = false;
+  assert(!bms_trigger_active());
+  trig_lvl = true;
+  assert(bms_trigger_active());
+  // Holding past TRIGGER_HOLD_MS clears the latch
+  now += TRIGGER_HOLD_MS;
+  assert(!bms_trigger_active());
+}
+'''
+
+FRAME_STUFF = r'''
+#define FRAME_DELIM          0x12
+#define STUFF_ESCAPE         0xDB
+#define STUFF_DELIM_REPLACE  0xDE
+#define STUFF_ESCAPE_REPLACE 0xDD
+'''
+FRAME_STUFF_MAIN = r'''
+int main(void) {
+  uint8_t buf[160];
+  // 131 bytes all needing stuffing: 1 + 131 + 131 + 1 = 264 (wraps uint8_t to 8)
+  memset(buf, FRAME_DELIM, 131);
+  assert(frame_stuff(buf, 131, sizeof buf) == 0);
+  // Normal frame with both escaped bytes
+  buf[0] = 0x01; buf[1] = FRAME_DELIM; buf[2] = STUFF_ESCAPE; buf[3] = 0x02;
+  uint8_t n = frame_stuff(buf, 4, sizeof buf);
+  assert(n == 8);
+  assert(buf[0] == FRAME_DELIM && buf[1] == 0x01 && buf[2] == STUFF_ESCAPE && buf[3] == STUFF_DELIM_REPLACE);
+  assert(buf[4] == STUFF_ESCAPE && buf[5] == STUFF_ESCAPE_REPLACE && buf[6] == 0x02 && buf[7] == FRAME_DELIM);
+}
+'''
+
 
 def main():
     suites = {
@@ -420,6 +541,12 @@ def main():
                                *[function("serial_debug.c", name) for name in
                                  ("serial_debug_printf", "serial_debug_send_cell_voltages",
                                   "serial_debug_send_pack_capacity")]], LOGGING_MAIN),
+        "fault": (FAULT, [function("bms.c", name) for name in
+                          ("bms_force_fault", "bms_error_is_recoverable", "bms_leave_fault")], FAULT_MAIN),
+        "trigger_v12": (TRIGGER_V12, [function("bms.c", name) for name in
+                                      ("bms_trigger_latch_set", "bms_trigger_latch_clear",
+                                       "bms_trigger_latch_expire", "bms_trigger_active")], TRIGGER_V12_MAIN),
+        "frame_stuff": (FRAME_STUFF, [function("dsn_protocol.c", "frame_stuff")], FRAME_STUFF_MAIN),
     }
     with tempfile.TemporaryDirectory() as directory:
         for name, (stubs, functions, assertions) in suites.items():
