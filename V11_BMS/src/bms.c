@@ -1107,7 +1107,15 @@ static bool bms_trigger_active(void)
   /* expire first: it may resync bms_trigger_prev_level to the pin */
   bms_trigger_latch_expire();
 
-  uint8_t level      = dio_read(DIO_TRIGGER_PRESSED);
+  uint8_t level = dio_read(DIO_TRIGGER_PRESSED);
+
+  /* Without a cleaner or while docked, latching is disabled and
+     bms_trigger_latch_expire() has already cleared the latch and synced
+     bms_trigger_prev_level to the pin. Report the live physical trigger so
+     fault dismissal and idle feedback still work, matching modes 0 and 2. */
+  if (!dsn_prot_get_vacuum_connected() || dio_read(DIO_CHARGER_CONNECTED))
+    return (level != 0u);
+
   uint8_t prev_level = bms_trigger_prev_level;
 
   if (level && !prev_level) // rising edge
