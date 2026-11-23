@@ -571,8 +571,11 @@ const uint16_t *bq7693_get_cell_voltages(bool fresh)
   else
   {
     /* +1: sw_timer_get_elapsed_time() subtracts one when the tick is below
-       the stamp (wrap), which a backdated stamp is right after boot */
+       the stamp (wrap), which a backdated stamp is right after boot.
+       Guard against landing on 0, which sw_timer reserves for "stopped". */
     bq7693_cells_time -= (BQ7693_CELL_REUSE_MS + 1u);
+    if (bq7693_cells_time == 0u)
+      bq7693_cells_time = 0xFFFFFFFFu;
   }
   return bq7693_cell_voltages;
 }
