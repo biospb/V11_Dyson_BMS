@@ -101,6 +101,13 @@ enum BMS_ERROR_CODE
  extern void bms_wakeup_interrupt_callback(void);
  extern void bms_interrupt_callback(void) ;
  extern void bms_interrupt_process(void);
+ extern void bms_request_pin_restart(bool trigger_press, bool display_press);
+ /* v1.4d: wake/sleep event log in uninitialised RAM, read back with J-Link */
+ enum bms_diag_event {
+   DIAG_BOOT = 1, DIAG_LS_ENTER, DIAG_LS_WAKE_EIC, DIAG_LS_WAKE_RTC, DIAG_SLEEP_REQ,
+   DIAG_DSN_SLEEP, DIAG_DSN_EDGE, DIAG_CONNECT, DIAG_DSN_WAKE_LEVEL, DIAG_PIN_RESTART
+ };
+ extern void bms_diag_log(uint8_t type, uint16_t data);
 
 
 /*-----------------------------------------------------------------------------
