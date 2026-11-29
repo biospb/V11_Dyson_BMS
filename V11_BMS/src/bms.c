@@ -145,7 +145,40 @@ static volatile bool rtc_wakeup_flag = false;
 //volatile: set by the trigger/charger/mode-button EIC callbacks while the
 //wake sources are armed, tested under a critical section before WFI.
 static volatile bool bms_wake_event = false;
+//True when this boot is the software reset that follows a light-sleep wake.
+static bool bms_booted_from_wake = false;
+//Which EIC channels fired while the wake sources were armed (bit n = EXTINT n).
+//V12 sleep fix 4: the cleaner is unpowered in light sleep and the button reaches
+//the pack only as a short pulse - gone by the time the pin can be read - so
+//the channel that woke us is what tells a press from a charger edge.
+static volatile uint16_t bms_wake_channels = 0;
 static struct rtc_module rtc_instance;
+
+#if LIGHT_SLEEP_ENABLE
+//Set by bms_handle_idle() on its timeout: only that path may use light sleep,
+//every other way into BMS_SLEEP (fault timeout, charge timeout) still ships.
+static bool     bms_sleep_from_idle     = false;
+//The press that woke the pack from light sleep, waiting for the cleaner.
+static bool     bms_wake_press_pending  = false;
+static sw_timer bms_wake_press_timer    = 0;
+//After a light-sleep wake, until the cleaner connects or the window lapses:
+//a press while the cleaner is still starting up counts as pending too,
+//instead of being dropped because nothing is connected yet.
+static bool     bms_wake_window         = false;
+//v1.4: restart requested from DSN_SLEEP on a trigger / display edge (0 = none).
+static volatile uint32_t bms_pin_restart_magic = 0u;
+#if LIGHT_SLEEP_RESET_ON_WAKE
+/* Above _estack (0x20000ED8): the startup code neither copies nor zeroes this,
+   so it survives NVIC_SystemReset(). Only trusted when RCAUSE says SYST. */
+#define LS_WAKE_MAGIC_ADDR      ((volatile uint32_t *)0x20000FF8u)
+#define LS_WAKE_MAGIC_PRESS     0x57414B31u   /* "WAK1" - woke, trigger held   */
+#define LS_WAKE_MAGIC_PIN       0x57414B30u   /* "WAK0" - woke on another pin  */
+/* v1.3: woke from the display (mode) button. The last bit carries the level
+   PA09 had while asleep, so the boot can tell when the button is let go. */
+#define LS_WAKE_MAGIC_DISP_LO   0x57414B32u   /* "WAK2" - display, PA09 idle low  */
+#define LS_WAKE_MAGIC_DISP_HI   0x57414B33u   /* "WAK3" - display, PA09 idle high */
+#endif
+#endif
 
 extern volatile struct eeprom_data eeprom_data;
 
@@ -181,8 +214,16 @@ static bool    bms_is_safe_to_discharge(void);
 static bool    bms_is_safe_to_charge(void);
 static bool    bms_is_pack_full(bool refresh);
 static bool    bms_in_storage_mode(void);
+static void    bms_check_empty_after_run(void);
+#if DIAG_EVENT_LOG
+static void    bms_diag_init(void);
+#endif
 static void    bms_handle_idle(void);
 static void    bms_handle_sleep(void);
+#if LIGHT_SLEEP_ENABLE
+static bool    bms_light_sleep(void);
+static bool    bms_light_sleep_cells_low(void);
+#endif
 static void    bms_handle_vacuum_running(void);
 static void    bms_handle_fault(void);
 static void    bms_handle_charger_connected(void);
@@ -211,6 +252,21 @@ static void    rtc_standby_timer_stop(void);
 /** @brief Initialize all BMS hardware: clocks, timers, pins, ADC, BQ7693, LEDs, EEPROM, UART. */
 void bms_init(void)
 {
+#if LIGHT_SLEEP_ENABLE && LIGHT_SLEEP_RESET_ON_WAKE
+  /* read and clear before anything can touch the top of RAM */
+  const uint32_t ls_magic = *LS_WAKE_MAGIC_ADDR;
+  *LS_WAKE_MAGIC_ADDR = 0u;
+  const bool ls_disp = (ls_magic == LS_WAKE_MAGIC_DISP_LO) || (ls_magic == LS_WAKE_MAGIC_DISP_HI);
+  const bool ls_woke = (PM->RCAUSE.bit.SYST != 0u)
+                       && ((ls_magic == LS_WAKE_MAGIC_PRESS) || (ls_magic == LS_WAKE_MAGIC_PIN) || ls_disp);
+#if DIAG_EVENT_LOG
+  bms_diag_init();
+  /* data: low byte = last byte of the wake magic ('0' pin, '1' trigger,
+     '2'/'3' display, other = cold boot), high byte = RCAUSE */
+  bms_diag_log(DIAG_BOOT, (uint16_t)(((uint16_t)PM->RCAUSE.reg << 8) | (ls_magic & 0xFFu)));
+#endif
+#endif
+
   //sets up clocks/IRQ handlers etc.
   system_init();
   //Initialise the sw_timer
@@ -221,6 +277,57 @@ void bms_init(void)
   //Set up the pins
   pins_init();
   dio_init();
+
+#if LIGHT_SLEEP_ENABLE && LIGHT_SLEEP_RESET_ON_WAKE
+  if (ls_woke)
+  {
+    bms_booted_from_wake = true;
+#if (LIGHT_SLEEP_WAKE_POWER_CYCLE_MS > 0)
+    /* pins_init() left PRECHARGE low: keep the cleaner unpowered long enough
+       to restart it, as re-inserting the pack would. The watchdog is not
+       running yet (started from the main loop). */
+    delay_ms(LIGHT_SLEEP_WAKE_POWER_CYCLE_MS);
+#else
+#if DISPLAY_BUTTON_WAIT_RELEASE
+    /* v1.3: woken by the display button - it is still held right now. Powering
+       the cleaner at once made it boot with that button down (the same press
+       that opens its service screens), after which it ignored the trigger
+       until the pack was re-inserted. Keep it unpowered until PA09 has been
+       back at its asleep level for DISPLAY_BUTTON_RELEASE_STABLE_MS, bounded
+       by DISPLAY_BUTTON_RELEASE_MAX_MS. pins_init() has the button rail on,
+       as it was through the sleep, so the levels compare. The watchdog is not
+       running yet (started from the main loop). */
+    if (ls_disp)
+    {
+      const bool idle_level = (ls_magic == LS_WAKE_MAGIC_DISP_HI);
+      uint16_t stable_ms = 0u;
+      for (uint16_t t = 0u; t < DISPLAY_BUTTON_RELEASE_MAX_MS; t += 5u)
+      {
+        if (port_pin_get_input_level(MODE_BUTTON_PIN) == idle_level)
+        {
+          stable_ms += 5u;
+          if (stable_ms >= DISPLAY_BUTTON_RELEASE_STABLE_MS)
+            break;
+        }
+        else
+        {
+          stable_ms = 0u;
+        }
+        delay_ms(5);
+      }
+    }
+#endif
+    /* The cleaner was unpowered through the sleep already. Power its logic
+       now, so it boots while the AFE settles and the rest of init runs -
+       DSN_INIT sets the same pin again later. (V12 sleep fix 5) */
+    port_pin_set_output_level(PRECHARGE_PIN, true);
+#endif
+#if LIGHT_SLEEP_START_ON_WAKE && (TRIGGER_TOGGLE_MODE == 1)
+    bms_wake_press_pending = (ls_magic == LS_WAKE_MAGIC_PRESS);
+    bms_wake_window        = true;
+#endif
+  }
+#endif
 
   if (!bms_adc_init())
     bms_force_fault(BMS_ERR_SENSOR_FAIL);
@@ -258,7 +365,92 @@ void bms_wakeup_interrupt_callback(void)
      between arming the wake sources and executing WFI, where the ISR would
      otherwise consume the edge and the core would then sleep through it. */
   bms_wake_event = true;
+  bms_wake_channels |= (uint16_t)(1u << extint_get_current_channel());
 }
+
+/**
+ * @brief v1.4: ask the main loop to restart the pack as from a light-sleep wake.
+ *
+ * Called by the protocol from DSN_SLEEP when the trigger or display button
+ * edge was seen while the cleaner was unpowered. The restart itself is done
+ * from bms_mainloop() (EEPROM commit, wake magic, NVIC_SystemReset), not from
+ * the protocol context.
+ */
+void bms_request_pin_restart(bool trigger_press, bool display_press)
+{
+#if LIGHT_SLEEP_ENABLE && LIGHT_SLEEP_RESET_ON_WAKE && DSN_SLEEP_EDGE_WAKE
+  if (trigger_press)
+    bms_pin_restart_magic = LS_WAKE_MAGIC_PRESS;
+  else if (display_press && (bms_pin_restart_magic == 0u))
+    bms_pin_restart_magic = LS_WAKE_MAGIC_DISP_LO;   /* no release wait in v1.4 */
+#else
+  (void)trigger_press;
+  (void)display_press;
+#endif
+}
+
+/*
+ * v1.4d diagnostic event log. 0x20000F00 is above _estack, so the startup code
+ * neither copies nor zeroes it and it survives NVIC_SystemReset(); a power-on
+ * leaves garbage, which the signature check turns into an empty log.
+ * Layout: [0] signature, [1] next index, [2..33] events.
+ * Event word: type << 24 | sequence (8 bit) << 16 | data (16 bit).
+ */
+#if DIAG_EVENT_LOG
+#define DIAG_BASE   ((volatile uint32_t *)0x20000F00u)
+#define DIAG_SIG    0xD1A61400u
+#define DIAG_N      32u
+static void bms_diag_init(void)
+{
+  if (DIAG_BASE[0] != DIAG_SIG)
+  {
+    for (uint32_t i = 1u; i < (2u + DIAG_N); ++i)
+      DIAG_BASE[i] = 0u;
+    DIAG_BASE[0] = DIAG_SIG;
+  }
+}
+#endif
+
+void bms_diag_log(uint8_t type, uint16_t data)
+{
+#if DIAG_EVENT_LOG
+  static uint8_t seq = 0u;   /* only orders events within one boot */
+  uint32_t idx = DIAG_BASE[1];
+  if (idx >= DIAG_N)
+    idx = 0u;
+  DIAG_BASE[2u + idx] = ((uint32_t)type << 24) | ((uint32_t)seq++ << 16) | data;
+  DIAG_BASE[1] = (idx + 1u) % DIAG_N;
+#else
+  (void)type;
+  (void)data;
+#endif
+}
+
+#if LIGHT_SLEEP_ENABLE && LIGHT_SLEEP_RESET_ON_WAKE && DSN_SLEEP_EDGE_WAKE
+/** @brief v1.4: carry out a restart requested by bms_request_pin_restart(). */
+static void bms_pin_restart_if_requested(void)
+{
+  const uint32_t magic = bms_pin_restart_magic;
+  if (magic == 0u)
+    return;
+  /* Only from a quiet pack: idle, nothing on the charger. Anything else
+     drops the request - the protocol's own wake handling still applies. */
+  if ((bms_state != BMS_IDLE) || dio_read(DIO_CHARGER_CONNECTED))
+  {
+    bms_pin_restart_magic = 0u;
+    return;
+  }
+  serial_debug_send_message("BMS:DSN_SLEEP edge -> restart\r\n");
+  bms_diag_log(DIAG_PIN_RESTART, (uint16_t)(magic & 0xFFu));
+  bms_fet_off(true);
+  bms_fet_off(false);
+  /* same commit as before a light sleep: the charge counter survives */
+  (void)eeprom_write();
+  *LS_WAKE_MAGIC_ADDR = magic;
+  __DSB();
+  NVIC_SystemReset();
+}
+#endif
 
 /** @brief BQ7693 ALERT pin interrupt callback, sets processing flag. */
 void bms_interrupt_callback(void)
@@ -607,6 +799,9 @@ void bms_mainloop(void)
   {
     if (bms_fault_requested)
       bms_state = BMS_FAULT;
+#if LIGHT_SLEEP_ENABLE && LIGHT_SLEEP_RESET_ON_WAKE && DSN_SLEEP_EDGE_WAKE
+    bms_pin_restart_if_requested();
+#endif
     BMS_PRINT("BMS_STATE: %s\r\n", bms_state_names[bms_state]);
 
     switch (bms_state)
@@ -656,8 +851,17 @@ void bms_mainloop(void)
           serial_debug_send_message("BMS:EEPROM_RESET_TO_DEFAULTS\r\n");
         }
 #endif
-        leds_sequence();
+        /* 400ms boot animation - skipped on a button wake, where the user is
+           waiting for the motor (V12 sleep fix 5) */
+        if (!bms_booted_from_wake)
+          leds_sequence();
         wdt_reset_count();
+
+#if LIGHT_SLEEP_ENABLE && LIGHT_SLEEP_RESET_ON_WAKE && LIGHT_SLEEP_START_ON_WAKE && (TRIGGER_TOGGLE_MODE == 1)
+        /* the waking press carried over the reset - its window starts now */
+        if (bms_wake_press_pending || bms_wake_window)
+          sw_timer_start(&bms_wake_press_timer);
+#endif
 
 #if SERIAL_DEBUG || PROT_DEBUG_PRINT
         //Initial debug blurb
@@ -1496,7 +1700,14 @@ static void interrupts_init(void)
   config_mode_pin.gpio_pin            = PIN_PA09A_EIC_EXTINT9;
   config_mode_pin.gpio_pin_mux        = MUX_PA09A_EIC_EXTINT9;
   config_mode_pin.gpio_pin_pull       = EXTINT_PULL_NONE;
+#if DISPLAY_BUTTON_WAKE_BOTH_EDGES
+  /* v1.1: any change wakes - the display button may pull the line low. Only
+     the standby wake uses this channel's callback; while awake the mode
+     button is read through dio, so the extra edges cost nothing. */
+  config_mode_pin.detection_criteria  = EXTINT_DETECT_BOTH;
+#else
   config_mode_pin.detection_criteria  = EXTINT_DETECT_RISING;
+#endif
 
   extint_chan_set_config(9, &config_mode_pin);
   extint_register_callback(bms_wakeup_interrupt_callback, 9, EXTINT_CALLBACK_TYPE_DETECT);
@@ -1998,6 +2209,44 @@ static void bms_handle_idle(void)
       vacuum_was_connected = vacuum_connected;
     }
 
+#if LIGHT_SLEEP_ENABLE && LIGHT_SLEEP_START_ON_WAKE && (TRIGGER_TOGGLE_MODE == 1)
+    /* Just woken: a press made while the cleaner is still coming up would be
+       dropped (no latching without a cleaner) - keep it as pending instead.
+       The window closes once the cleaner connects or the timer lapses. */
+    if (bms_wake_window)
+    {
+      if (vacuum_connected
+          || sw_timer_is_elapsed(&bms_wake_press_timer, LIGHT_SLEEP_WAKE_PRESS_MS))
+      {
+        bms_wake_window = false;
+      }
+      else if (trigger_pressed && !trigger_was_pressed
+               && !dio_read(DIO_CHARGER_CONNECTED))
+      {
+        bms_wake_press_pending = true;
+        sw_timer_start(&bms_wake_press_timer);
+        BMS_PRINT("BMS:WAKE_WINDOW press kept\r\n");
+      }
+    }
+
+    /* The press that woke us from light sleep was over before the cleaner
+       came up and connected - count it as the "on" press once it does. */
+    if (bms_wake_press_pending)
+    {
+      if (sw_timer_is_elapsed(&bms_wake_press_timer, LIGHT_SLEEP_WAKE_PRESS_MS))
+      {
+        bms_wake_press_pending = false;
+      }
+      else if (vacuum_connected && !dio_read(DIO_CHARGER_CONNECTED))
+      {
+        bms_wake_press_pending = false;
+        bms_trigger_latch_set(true);
+        trigger_pressed = true;
+        BMS_PRINT("BMS:WAKE_PRESS -> start\r\n");
+      }
+    }
+#endif
+
     if(true == vacuum_connected)
       sleep_time = (IDLE_TIME * 1000ul);
     else
@@ -2018,7 +2267,9 @@ static void bms_handle_idle(void)
     {
       if (!trigger_was_pressed)
       {
+#if PRESS_LED_FLASH
         leds_blink_leds(10);
+#endif
         sw_timer_start(&bms_timer);
       }
 
@@ -2058,8 +2309,152 @@ static void bms_handle_idle(void)
 
   //Reached the end of our wait loop, with nobody pulling the trigger, or plugging in charger.
   //Transit to sleep state
+#if LIGHT_SLEEP_ENABLE
+  bms_sleep_from_idle = true;
+#endif
   bms_state = BMS_SLEEP;
 }
+
+#if LIGHT_SLEEP_ENABLE
+/** @brief True if any cell is under LIGHT_SLEEP_MIN_CELL_MV, or the cells cannot be read. */
+static bool bms_light_sleep_cells_low(void)
+{
+  bq7693_comm_clear_error();
+  const uint16_t *v = bq7693_get_cell_voltages(true);
+  if ((v == NULL) || !bq7693_comm_healthy())
+    return true;   // cannot tell - SHIP is the safe answer
+
+  for (uint8_t i = 0; i < 7u; ++i)
+  {
+    if (v[i] < LIGHT_SLEEP_MIN_CELL_MV)
+      return true;
+  }
+  return false;
+}
+
+/**
+ * @brief Light sleep for V12: MCU STANDBY with the AFE kept on, instead of SHIP.
+ *
+ * The V12 power button cannot pulse BOOT, so after SHIP only the charger or
+ * re-inserting the pack brings it back. In STANDBY the MCU keeps power and the
+ * trigger / charger / mode pins wake it through the EIC, like the dock standby.
+ *
+ * @return true  - woke on a pin (state set to IDLE) or faulted; do not ship.
+ *         false - a cell is low or the pack has been unused too long: ship.
+ */
+static bool bms_light_sleep(void)
+{
+  uint8_t rtc_wakes = 0;
+
+  if (bms_light_sleep_cells_low())
+  {
+    serial_debug_send_message("BMS:LIGHT_SLEEP refused, cell low -> SHIP\r\n");
+    return false;
+  }
+
+  if (!bms_balance_stop() && !bms_balance_stop())
+    return false;   // SHIP ends any bleed; standby would leave it running
+
+  bms_fet_off(true);
+  bms_fet_off(false);
+  leds_off();
+#if LIGHT_SLEEP_RESET_ON_WAKE
+  /* cleaner logic supply off for the sleep, as SHIP would leave it */
+  port_pin_set_output_level(PRECHARGE_PIN, false);
+#endif
+
+  /* same commit as before SHIP, in case the pack is pulled while asleep */
+  if (eeprom_write() == EEPROM_WRITE_FAILED)
+  {
+    bms_force_fault(BMS_ERR_EEPROM_FAIL);
+    return true;
+  }
+
+  for (;;)
+  {
+    rtc_standby_timer_start();
+    bms_enter_standby();
+    serial_debug_send_message("BMS:LIGHT_SLEEP\r\n");
+    /* v1.3: the display button line as it sits while asleep (button released) */
+    const bool mode_idle_level = port_pin_get_input_level(MODE_BUTTON_PIN);
+    bms_diag_log(DIAG_LS_ENTER, (uint16_t)((mode_idle_level ? 1u : 0u)
+                 | (port_pin_get_input_level(TRIGGER_PRESSED_PIN) ? 2u : 0u)));
+
+    system_set_sleepmode(SYSTEM_SLEEPMODE_STANDBY);
+    /* test-then-sleep atomically - see the dock standby */
+    system_interrupt_enter_critical_section();
+    if (!bms_wake_event && !rtc_wakeup_flag)
+    {
+      system_sleep(); // WFI
+    }
+    system_interrupt_leave_critical_section();
+
+    /* sampled first thing: the press that woke us is usually still held.
+       Read the PIN, not dio_read(): the debounce task does not run in
+       standby, so dio_read() still returns the level from before the sleep
+       and the waking press was never seen (V12 sleep fix 3). */
+    /* A press is the trigger still held, OR a wake that came through the
+       trigger (EXTINT 4) or mode button (EXTINT 9) channel - the pulse may be
+       over already. A charger-only wake (EXTINT 6) is not a press. */
+#if DISPLAY_BUTTON_WAKE_STARTS_MOTOR
+    const uint16_t press_channels = (uint16_t)((1u << 4) | (1u << 9));
+#else
+    /* v1.1: the display (mode) button only wakes the pack, it does not start
+       the motor - only the trigger / power button channel counts as a press */
+    const uint16_t press_channels = (uint16_t)(1u << 4);
+#endif
+    const bool trigger_at_wake = port_pin_get_input_level(TRIGGER_PRESSED_PIN)
+                                 || ((bms_wake_channels & press_channels) != 0u);
+    /* data: EIC channels that fired (bits 4 trigger, 6 charger, 9 display),
+       bit 12 = PA09 level now, bit 13 = PA04 level now */
+    bms_diag_log((rtc_wakeup_flag && !bms_wake_event) ? DIAG_LS_WAKE_RTC : DIAG_LS_WAKE_EIC,
+                 (uint16_t)((bms_wake_channels & 0x0FFFu)
+                 | (port_pin_get_input_level(MODE_BUTTON_PIN) ? 0x1000u : 0u)
+                 | (port_pin_get_input_level(TRIGGER_PRESSED_PIN) ? 0x2000u : 0u)));
+
+    bms_leave_standby();
+    rtc_standby_timer_stop();
+
+    if (rtc_wakeup_flag && !bms_wake_event)
+    {
+      rtc_wakeup_flag = false;
+      serial_debug_send_message("BMS:LIGHT_SLEEP RTC_WAKE\r\n");
+      if ((++rtc_wakes >= LIGHT_SLEEP_MAX_RTC_WAKES) || bms_light_sleep_cells_low())
+      {
+        serial_debug_send_message("BMS:LIGHT_SLEEP over -> SHIP\r\n");
+        return false;
+      }
+      continue;
+    }
+
+    rtc_wakeup_flag = false;
+    serial_debug_send_message("BMS:LIGHT_SLEEP EIC_WAKE\r\n");
+#if LIGHT_SLEEP_RESET_ON_WAKE
+    /* restart as from power-on; the EEPROM was committed above */
+    if (trigger_at_wake)
+      *LS_WAKE_MAGIC_ADDR = LS_WAKE_MAGIC_PRESS;
+    else if ((bms_wake_channels & (uint16_t)(1u << 9)) != 0u)
+      *LS_WAKE_MAGIC_ADDR = mode_idle_level ? LS_WAKE_MAGIC_DISP_HI : LS_WAKE_MAGIC_DISP_LO;
+    else
+      *LS_WAKE_MAGIC_ADDR = LS_WAKE_MAGIC_PIN;
+    __DSB();
+    NVIC_SystemReset();
+#endif
+    dsn_prot_reset();
+#if LIGHT_SLEEP_START_ON_WAKE && (TRIGGER_TOGGLE_MODE == 1)
+    if (trigger_at_wake)
+    {
+      bms_wake_press_pending = true;
+      sw_timer_start(&bms_wake_press_timer);
+    }
+#else
+    (void)trigger_at_wake;
+#endif
+    bms_state = BMS_IDLE;
+    return true;
+  }
+}
+#endif
 
 /** @brief Sleep: save EEPROM, disable FETs, enter BQ7693 SHIP mode. */
 static void bms_handle_sleep(void)
@@ -2077,6 +2472,15 @@ static void bms_handle_sleep(void)
   }
   bms_state = BMS_IDLE;
   return;
+#endif
+
+#if LIGHT_SLEEP_ENABLE
+  {
+    const bool from_idle = bms_sleep_from_idle;
+    bms_sleep_from_idle = false;
+    if (from_idle && bms_light_sleep())
+      return;
+  }
 #endif
 
   bms_wdt_deinit();
@@ -2279,6 +2683,7 @@ static void bms_handle_vacuum_running(void)
       bms_debug_dump_temps("vac_end");
       serial_debug_send_cell_voltages();
 #endif
+      bms_check_empty_after_run();
       bms_state = BMS_IDLE;
       return;
     }
@@ -2294,6 +2699,50 @@ static void bms_handle_vacuum_running(void)
 
     sw_timer_delay_ms(60);
   }
+}
+
+/**
+ * @brief After the motor stops, decide on rested cells whether the pack is empty.
+ *
+ * The cleaner is told the pack minimum is HANDSHAKE_MIN_CELL_MV per cell and is
+ * sent the AVERAGE cell voltage, so on a V12 it stops the motor by itself -
+ * screen shows "empty" - before any cell reaches CELL_LOWEST_DISCHARGE_VOLTAGE.
+ * The BMS then never faults with BMS_ERR_PACK_DISCHARGED, the only place that
+ * set full_discharge_seen, so the capacity was never learned and the runtime
+ * stayed computed from the 4000mAh default (too high after every charge).
+ *
+ * Same test as the fault path: any cell under CELL_EMPTY_RESTED_VOLTAGE after
+ * one second without the motor load. Only ever SETS the marker - a stop with
+ * charge left must not throw away a marker from an earlier empty stop.
+ */
+static void bms_check_empty_after_run(void)
+{
+  sw_timer_delay_ms(1000);
+  bq7693_comm_clear_error();
+  const uint16_t *rested = bq7693_get_cell_voltages(true);
+  if (!bq7693_comm_healthy())
+    return;
+
+  bool empty = false;
+  for (uint8_t i = 0; i < 7u; ++i)
+  {
+    if (rested[i] < CELL_IMPLAUSIBLE_VOLTAGE)
+      return;   // broken measurement, never learn from it
+    if (rested[i] < CELL_EMPTY_RESTED_VOLTAGE)
+      empty = true;
+  }
+
+  if (!empty)
+    return;
+
+  BMS_PRINT("BMS:EMPTY after run - capacity learning armed\r\n");
+  eeprom_data.full_discharge_seen = 1;
+  eeprom_data.current_charge_level = 0;
+  cc_uah_remainder_q15 = 0;
+  /* Motor is off, so a flash erase is safe here; the marker must survive
+     until the next full charge. */
+  if (eeprom_write() == EEPROM_WRITE_FAILED)
+    bms_force_fault(BMS_ERR_EEPROM_FAIL);
 }
 
 /** @brief Fault: display error, retry safety for transient faults, keep protocol alive. */
@@ -2357,7 +2806,9 @@ static void bms_handle_fault(void)
           empty = false;
           break;
         }
-        if (rested[i] < CELL_LOWEST_DISCHARGE_VOLTAGE)
+        /* Rested, not loaded: see CELL_EMPTY_RESTED_VOLTAGE. Comparing against
+           the loaded cut-out here meant the cells' rebound always cleared it. */
+        if (rested[i] < CELL_EMPTY_RESTED_VOLTAGE)
           empty = true;
       }
       eeprom_data.full_discharge_seen = empty;
@@ -3463,6 +3914,7 @@ static void bms_enter_standby(void)
   // callback would fire on it at once and count as a wake. Drop the stale
   // flags first; anything that happens from here on is a real wake.
   bms_wake_event = false;
+  bms_wake_channels = 0u;
   extint_chan_clear_detected(9);
   extint_chan_clear_detected(4);
   extint_chan_clear_detected(6);

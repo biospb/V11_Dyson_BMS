@@ -399,6 +399,14 @@ void dsn_prot_mainloop(void)
       // which would re-enter this function - see handle_sleep().
       if (sw_timer_is_elapsed(&sleep_timer, SLEEP_SETTLE_MS))
       {
+#if DSN_SLEEP_EDGE_WAKE
+        /* v1.4: edges from the cleaner shutting down are over - from here
+           on a trigger / display edge is a real press. */
+        extint_chan_clear_detected(4);
+        extint_chan_clear_detected(9);
+#endif
+        bms_diag_log(DIAG_DSN_SLEEP, (uint16_t)((dio_read(DIO_MODE_BUTTON) ? 1u : 0u)
+                     | (port_pin_get_input_level(MODE_BUTTON_PIN) ? 2u : 0u)));
         dsn_state = DSN_SLEEP;
         DSN_PRINT("PROT:SLEEP\r\n");
       }
@@ -424,8 +432,28 @@ void dsn_prot_mainloop(void)
            ||  dio_read(DIO_TRIGGER_PRESSED)
            || (charger_at_sleep && !dio_read(DIO_CHARGER_CONNECTED)))
       {
+        /* data: bit0 mode button changed, bit1 trigger, bit2 charger removed */
+        bms_diag_log(DIAG_DSN_WAKE_LEVEL, (uint16_t)(
+            ((dio_read(DIO_MODE_BUTTON) != mode_btn_at_sleep) ? 1u : 0u)
+          | (dio_read(DIO_TRIGGER_PRESSED) ? 2u : 0u)
+          | ((charger_at_sleep && !dio_read(DIO_CHARGER_CONNECTED)) ? 4u : 0u)));
         dsn_state = DSN_INIT;
       }
+#if DSN_SLEEP_EDGE_WAKE
+      /* v1.4: with the cleaner unpowered a press arrives as a pulse too short
+         for the 50 ms debounce above. The EIC still flags its edge - hand it to
+         the BMS, which restarts the pack as from a light-sleep wake. */
+      else if (extint_chan_is_detected(4) || extint_chan_is_detected(9))
+      {
+        const bool trig = extint_chan_is_detected(4);
+        const bool disp = extint_chan_is_detected(9);
+        extint_chan_clear_detected(4);
+        extint_chan_clear_detected(9);
+        DSN_PRINT("PROT:SLEEP_EDGE\r\n");
+        bms_diag_log(DIAG_DSN_EDGE, (uint16_t)((trig ? (1u << 4) : 0u) | (disp ? (1u << 9) : 0u)));
+        bms_request_pin_restart(trig, disp);
+      }
+#endif
       break;
 
     default:
@@ -730,6 +758,7 @@ static bool process_rx_frame(void)
   {
     DSN_PRINT("PROT:HS\r\n");
     vacuum_connected = true;
+    bms_diag_log(DIAG_CONNECT, 0u);
   }
 
   if (resp_payload_len == 0)
@@ -1199,6 +1228,7 @@ static void build_trigger_response(uint8_t *out_data, uint16_t *out_len)
  */
 static void handle_sleep(void)
 {
+  bms_diag_log(DIAG_SLEEP_REQ, 0u);
   sleep_flag       = true;
   vacuum_connected = false;
   charger_at_sleep  = dio_read(DIO_CHARGER_CONNECTED);

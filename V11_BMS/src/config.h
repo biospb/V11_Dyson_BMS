@@ -9,7 +9,9 @@
 #ifndef CONFIG_H_
 #define CONFIG_H_
 
-#define FIRMWARE_VERSION_STR                "V11-BMS-1.0"
+// Shown on the cleaner's display as "BMS version" (filter out + hold the display
+// button). Max 21 characters - the protocol field is 22 bytes (see dsn_protocol.c).
+#define FIRMWARE_VERSION_STR                "Kerekes Lorand PFA"
 
 // Pin definitions
 #define LED_ERR_RIGHT                       PIN_PA00
@@ -106,6 +108,21 @@
 #define CELL_OVERVOLTAGE_TRIP               4250    //BMS will trip out at this voltage - NB DO NOT set outside of 3150mV - 4700mV or it wont' work! 
 #define CELL_UNDERVOLTAGE_TRIP              2450    //BMS will trip out at this voltage - NB DO NOT set outside of 1700mv - 3000mV or it wont' work!
 
+// Rested cell voltage below which a discharge cut-out counts as "pack empty"
+// for capacity learning (full_discharge_seen).
+//
+// The cut-out itself happens UNDER LOAD, at CELL_LOWEST_DISCHARGE_VOLTAGE /
+// CELL_UNDERVOLTAGE_TRIP. One second after the FETs open, the cells rebound by
+// several hundred millivolts - an empty 18650 rests around 2.8-3.2V - so
+// requiring the rested reading to still be under the loaded cut-out meant the
+// marker was practically never set, the capacity was never learned and stayed
+// at the PACK_MAX_CAPACITY_MAH default, and the runtime estimate was too high.
+//
+// 3300mV rested is the last few percent of an NMC 18650. A pack with real
+// charge left (rested 3.5V and up) would need a loaded sag of over a volt to
+// reach the cut-out, so a sag-only trip is still rejected.
+#define CELL_EMPTY_RESTED_VOLTAGE           3300    //mV
+
 //18650 cell temperature limits from Molicell datasheet.
 #define MAX_PACK_TEMPERATURE                60       //'C - if pack temperature greater than this, no charge/discharge allowed.
 // Charge temperature window, with hysteresis. A charge only STARTS (or resumes
@@ -148,6 +165,70 @@
 // enough time - that is the whole reason SHIP exists - so this is a bench
 // setting, not a shipping one.
 #define SHIP_MODE_ENABLE                    1
+
+// V12: the cleaner's power button has no hardware path to the BQ7693 BOOT pin,
+// so a pack in SHIP can only be woken by the charger or by re-inserting it.
+// With this at 1 the idle timeout goes to MCU STANDBY instead (AFE kept on,
+// FETs off, wake on trigger / charger / mode pin, RTC every 2 days), and SHIP
+// is used only when a cell is low or after LIGHT_SLEEP_MAX_RTC_WAKES periods.
+#define LIGHT_SLEEP_ENABLE                  1
+#define LIGHT_SLEEP_MIN_CELL_MV             3300    // any cell below -> SHIP
+#define LIGHT_SLEEP_MAX_RTC_WAKES           7       // x 2 days = 14 days unused -> SHIP
+// The press that wakes the pack also starts the motor, if the cleaner connects
+// within LIGHT_SLEEP_WAKE_PRESS_MS (TRIGGER_TOGGLE_MODE 1 only).
+#define LIGHT_SLEEP_START_ON_WAKE           1
+#define LIGHT_SLEEP_WAKE_PRESS_MS           8000ul
+// V12 sleep fix 2: resuming from STANDBY left the pack able to light the
+// cleaner's display but not run the motor, while re-inserting it always worked.
+// With this at 1 a pin wake does what re-insertion does: the cleaner's logic
+// supply (precharge) is kept off through the sleep, the MCU restarts through
+// NVIC_SystemReset() and comes up exactly as from power-on, and the cleaner
+// is held unpowered for LIGHT_SLEEP_WAKE_POWER_CYCLE_MS so it restarts too.
+// The waking press is carried across the reset (top of RAM, checked against
+// RCAUSE.SYST) and still starts the motor within LIGHT_SLEEP_WAKE_PRESS_MS.
+#define LIGHT_SLEEP_RESET_ON_WAKE           1
+// V12 sleep fix 5: 0 - the cleaner has already been unpowered for the whole
+// sleep (precharge off on entry), so no extra off-time is needed on wake.
+// With 0 the precharge is switched on straight after pins_init(), so the
+// cleaner boots in parallel with the AFE settle instead of after it, and the
+// boot LED animation is skipped on a wake. Was 1000 in sleep fix 2..4.
+#define LIGHT_SLEEP_WAKE_POWER_CYCLE_MS     0ul
+
+// 10ms flash of the pack LEDs on every trigger/button press while idle.
+// V12 sleep fix 6: off - the stock pack does not flash on a press.
+#define PRESS_LED_FLASH                     0
+
+// v1.5 (28.11): the display button cannot wake the pack once the cleaner is
+// unpowered in sleep - measured with the v1.4d event log, and v1.1 behaves the
+// same. Settings below are back to v1.0 behaviour.
+// v1.1: the display (mode) button line, PA09 / EXTINT 9, wakes the pack from
+// light sleep on ANY change (rising or falling), in case the button pulls the
+// line low. A wake from it only powers the cleaner (display on) - it does NOT
+// count as a motor start press; only the trigger / power button does.
+#define DISPLAY_BUTTON_WAKE_BOTH_EDGES      0   // v1.5: as v1.0 (rising edge)
+#define DISPLAY_BUTTON_WAKE_STARTS_MOTOR    1   // v1.5: as v1.0 (channel 9 counts as a press)
+// v1.3: after a display-button wake, keep the cleaner unpowered until the
+// button is released (PA09 back at its asleep level for STABLE_MS, at most
+// MAX_MS). Powering it while the button was still held left it ignoring the
+// trigger until the pack was re-inserted.
+// v1.4: 0 again - with the cleaner powered only after release (v1.3) it never
+// saw the press, so the display stayed dark. The real cause of v1.1's "trigger
+// ignored afterwards" is fixed by DSN_SLEEP_EDGE_WAKE below.
+#define DISPLAY_BUTTON_WAIT_RELEASE         0
+#define DISPLAY_BUTTON_RELEASE_STABLE_MS    150u
+#define DISPLAY_BUTTON_RELEASE_MAX_MS       2000u
+// v1.4: after the cleaner reports the motor off, the pack cuts its supply and
+// waits in DSN_SLEEP, polling the debounced (50 ms) trigger / mode levels. With
+// the cleaner unpowered a press reaches the pack only as a short pulse, which
+// that poll misses - until the pack drops into light sleep (20 s) and the EIC
+// catches it. So a press in those 20 s was lost (v1.1: display lit, trigger
+// ignored; v1.3: second display press ignored). With 1, DSN_SLEEP also checks
+// the EIC edge flags of the trigger (4) and display (9) channels, and an edge
+// restarts the pack exactly as a light-sleep wake does.
+#define DSN_SLEEP_EDGE_WAKE                 0   // v1.5: off, as v1.0
+// v1.4d: wake/sleep event log at 0x20000F00 (above _estack, not zeroed by the
+// startup code, survives NVIC_SystemReset). Read with J-Link: mem32 0x20000F00 34
+#define DIAG_EVENT_LOG                      0   // v1.5: off
 
 // How long BMS_FAULT keeps blinking its error code before giving up and going
 // to SHIP mode. Without this the fault state loops forever - which for
@@ -311,14 +392,14 @@
 // the one the hand already knows. Neither gesture has to be learned at the
 // expense of the other, and a long press always ends with the latch clear, so
 // it doubles as the way out of one set by accident.
-#define TRIGGER_TOGGLE_MODE                 2
+#define TRIGGER_TOGGLE_MODE                 1
 // How long a press has to last to count as "held" rather than "tapped".
 #define TRIGGER_HOLD_MS                     400
 // Longest the motor runs on a latch (modes 1 and 2) before it is dropped, so a
 // cleaner put down with the motor latched on does not run the pack flat. A
 // trigger physically held at that moment keeps the motor running. The latch
 // is also dropped by any fault and by a charger appearing.
-#define TRIGGER_LATCH_MAX_MS                (30 * 60 * 1000ul)
+#define TRIGGER_LATCH_MAX_MS                (60 * 60 * 1000ul)
 
 //-----------------------------------------------------------------------------
 // Passive cell balancing (BQ7693 internal balance FETs)
